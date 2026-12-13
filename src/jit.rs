@@ -21,6 +21,33 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+/// What `compile_cached` is doing, for a progress display.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// lifting: `done` of `total` functions lifted
+    Lift,
+    /// compiling: `done` of `total` functions compiled
+    Compile,
+    /// linking the machine code (from the cache, or just compiled)
+    Link,
+}
+
+static PROGRESS: std::sync::OnceLock<fn(Step, usize, usize)> = std::sync::OnceLock::new();
+
+/// `f(step, done, total)` is called now and then while compiling (from any thread).
+pub fn on_progress(f: fn(Step, usize, usize)) {
+    let _ = PROGRESS.set(f);
+}
+
+fn progress(step: Step, done: usize, total: usize) {
+    if let Some(f) = PROGRESS.get() {
+        f(step, done, total);
+    }
+}
+
+/// How often (in functions) progress is reported.
+const EVERY: usize = 256;
+
 pub struct Compiled {
     _module: JITModule,
     enter: extern "C" fn(*mut Cpu, *const u8),
@@ -149,7 +176,11 @@ pub fn compile_cached(prog: &Program, smc: &Smc, code: &mut Code, hooks: &[(u32,
         None => {
             // lifting: one thread (the decoder's cache is shared)
             let mut lifted: Vec<(u32, FuncId, Function)> = Vec::with_capacity(prog.fns.len());
-            for (&addr, f) in &prog.fns {
+            let total = prog.fns.len();
+            for (k, (&addr, f)) in prog.fns.iter().enumerate() {
+                if k % EVERY == 0 {
+                    progress(Step::Lift, k, total);
+                }
                 let id = id_of(addr);
                 ctx.func.signature = guest_sig.clone();
                 ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -217,6 +248,7 @@ pub fn compile_cached(prog: &Program, smc: &Smc, code: &mut Code, hooks: &[(u32,
             blobs
         }
     };
+    progress(Step::Link, 0, blobs.len());
     for b in &blobs {
         module.define_function_bytes(b.id, b.align, &b.bytes, &b.relocs).expect("defining a compiled function");
     }
@@ -303,6 +335,8 @@ fn compile_all(isa: &dyn cranelift_codegen::isa::TargetIsa, lifted: Vec<(u32, Fu
     let work: Vec<Mutex<Option<(u32, FuncId, Function)>>> = lifted.into_iter().map(|l| Mutex::new(Some(l))).collect();
     let done: Vec<Mutex<Option<(u32, FuncId, Result<Blob, String>)>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    progress(Step::Compile, 0, n);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -327,6 +361,10 @@ fn compile_all(isa: &dyn cranelift_codegen::isa::TargetIsa, lifted: Vec<(u32, Fu
                         Err(e) => Err(format!("{:?}", e.inner)),
                     };
                     *done[k].lock().unwrap() = Some((addr, id, r));
+                    let f = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                    if f % EVERY == 0 {
+                        progress(Step::Compile, f, n);
+                    }
                 }
             });
         }

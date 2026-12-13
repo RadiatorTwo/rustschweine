@@ -656,6 +656,7 @@ impl App {
         win.focus_window();
         self.window = Some(win);
         self.gl = Some(gl);
+        crate::splash::close();
         if let Some((px, w, h)) = self.early.take() {
             self.frame(&px, w, h);
         }
