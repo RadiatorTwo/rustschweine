@@ -362,7 +362,7 @@ fn compile_all(isa: &dyn cranelift_codegen::isa::TargetIsa, lifted: Vec<(u32, Fu
                     };
                     *done[k].lock().unwrap() = Some((addr, id, r));
                     let f = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                    if f % EVERY == 0 {
+                    if f % EVERY == 0 || f == n {
                         progress(Step::Compile, f, n);
                     }
                 }
